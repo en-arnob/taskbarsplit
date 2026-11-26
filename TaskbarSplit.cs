@@ -103,6 +103,17 @@ namespace TaskbarSplit
         [DllImport("user32.dll")] public static extern int GetSystemMetrics(int index);
         [DllImport("user32.dll")] public static extern uint SendInput(uint count, INPUT[] inputs, int size);
         [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr ctx);
+        [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT p);
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct MSG { public IntPtr hwnd; public uint message; public IntPtr wParam, lParam; public uint time; public POINT pt; }
+
+        [DllImport("user32.dll")] public static extern int GetMessage(out MSG msg, IntPtr hwnd, uint min, uint max);
+        [DllImport("user32.dll")] public static extern bool PeekMessage(out MSG msg, IntPtr hwnd, uint min, uint max, uint remove);
+        [DllImport("user32.dll")] public static extern bool TranslateMessage(ref MSG msg);
+        [DllImport("user32.dll")] public static extern IntPtr DispatchMessage(ref MSG msg);
+        [DllImport("user32.dll")] public static extern bool PostThreadMessage(uint tid, uint msg, IntPtr w, IntPtr l);
+        [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr GetModuleHandle(string name);
 
         public const uint EVENT_OBJECT_DESTROY = 0x8001;
@@ -251,29 +262,53 @@ namespace TaskbarSplit
             return false;
         }
 
+        // Refreshes on request, and keeps refreshing every 250 ms while the pointer is over a
+        // taskbar, so the snapshot follows buttons that appear, close or slide around even
+        // when the mouse is not moving.
         void Loop()
         {
+            int tick = 0;
             while (true)
             {
-                wake.WaitOne();
+                bool requested = wake.WaitOne(250);
                 if (stopping) return;
-                try { Refresh(); } catch (Exception e) { Log.Write("refresh failed: " + e); }
+                try
+                {
+                    if (requested || tick++ % 8 == 0) UpdateTrays();   // cheap; catches Explorer restarts and taskbar moves
+                    Native.POINT c;
+                    bool over = Native.GetCursorPos(out c) && OverTaskbar(new Point(c.x, c.y));
+                    if (requested || over) Refresh();
+                }
+                catch (Exception e) { Log.Write("refresh failed: " + e); }
             }
         }
 
-        void Refresh()
+        List<IntPtr> trays = new List<IntPtr>();
+
+        void UpdateTrays()
         {
-            List<IntPtr> trays = new List<IntPtr>();
+            List<IntPtr> found = new List<IntPtr>();
             Native.EnumWindows(delegate(IntPtr h, IntPtr l)
             {
                 StringBuilder cls = new StringBuilder(64);
                 Native.GetClassName(h, cls, cls.Capacity);
                 string c = cls.ToString();
-                if (c == "Shell_TrayWnd" || c == "Shell_SecondaryTrayWnd") trays.Add(h);
+                if (c == "Shell_TrayWnd" || c == "Shell_SecondaryTrayWnd") found.Add(h);
                 return true;
             }, IntPtr.Zero);
 
             List<Rectangle> bars = new List<Rectangle>();
+            foreach (IntPtr tray in found)
+            {
+                Native.RECT wr;
+                if (Native.GetWindowRect(tray, out wr)) bars.Add(Rectangle.FromLTRB(wr.left, wr.top, wr.right, wr.bottom));
+            }
+            trays = found;
+            taskbars = bars.ToArray();
+        }
+
+        void Refresh()
+        {
             List<Rectangle> idle = new List<Rectangle>();
             System.Windows.Automation.Condition cond = new System.Windows.Automation.PropertyCondition(
                 System.Windows.Automation.AutomationElement.ClassNameProperty, "Taskbar.TaskListButtonAutomationPeer");
@@ -284,9 +319,7 @@ namespace TaskbarSplit
 
             foreach (IntPtr tray in trays)
             {
-                Native.RECT wr;
-                if (Native.GetWindowRect(tray, out wr)) bars.Add(Rectangle.FromLTRB(wr.left, wr.top, wr.right, wr.bottom));
-
+                if (!Native.IsWindow(tray)) continue;
                 // The root must be a live element, so fetch it before the cache request is active.
                 System.Windows.Automation.AutomationElement root = System.Windows.Automation.AutomationElement.FromHandle(tray);
                 System.Windows.Automation.AutomationElementCollection found;
@@ -301,7 +334,6 @@ namespace TaskbarSplit
                     idle.Add(new Rectangle((int)r.X, (int)r.Y, (int)r.Width, (int)r.Height));
                 }
             }
-            taskbars = bars.ToArray();
             idlePinned = idle.ToArray();
             Log.Write("refresh: " + trays.Count + " taskbars, idle pinned = " + string.Join(" ", Array.ConvertAll(idlePinned, r => r.ToString())));
         }
@@ -315,8 +347,12 @@ namespace TaskbarSplit
 
     // Low-level mouse hook: a single left click on a pinned app that is not running
     // is swallowed; a second click within the double-click time goes through and launches it.
-    class DoubleClickGuard : NativeWindow, IDisposable
+    // The hook lives on its own high-priority thread with its own message loop. If it ran on the
+    // UI thread, any stall there (rescans, window property writes) would make Windows time the
+    // hook out and let the click through, and repeated timeouts make Windows drop the hook entirely.
+    class DoubleClickGuard : IDisposable
     {
+        const uint WM_QUIT = 0x0012;
         const int WH_MOUSE_LL = 14;
         const int WM_MOUSEMOVE = 0x0200, WM_LBUTTONDOWN = 0x0201, WM_LBUTTONUP = 0x0202;
         const uint LLMHF_INJECTED = 0x1;
@@ -328,6 +364,9 @@ namespace TaskbarSplit
         readonly TaskbarButtons buttons = new TaskbarButtons();
         readonly Native.LowLevelMouseProc proc;
         IntPtr hook;
+        readonly Thread thread;
+        volatile uint threadId;
+        readonly ManualResetEvent started = new ManualResetEvent(false);
         State state;
         Point downPoint;
         bool haveFirstClick;
@@ -339,10 +378,30 @@ namespace TaskbarSplit
 
         public DoubleClickGuard()
         {
-            CreateHandle(new CreateParams());
             proc = HookProc;
+            thread = new Thread(HookThread);
+            thread.IsBackground = true;
+            thread.Priority = ThreadPriority.Highest;
+            thread.Start();
+            started.WaitOne();
+        }
+
+        void HookThread()
+        {
+            threadId = Native.GetCurrentThreadId();
+            Native.MSG msg;
+            Native.PeekMessage(out msg, IntPtr.Zero, 0, 0, 0);   // create the message queue before anyone posts to it
             hook = Native.SetWindowsHookEx(WH_MOUSE_LL, proc, Native.GetModuleHandle(null), 0);
             Log.Write("mouse hook = " + hook + (hook == IntPtr.Zero ? " error " + Marshal.GetLastWin32Error() : ""));
+            started.Set();
+
+            while (Native.GetMessage(out msg, IntPtr.Zero, 0, 0) > 0)
+            {
+                if (msg.hwnd == IntPtr.Zero && msg.message == WM_INJECT_DOWN) { InjectDown(); continue; }
+                Native.TranslateMessage(ref msg);
+                Native.DispatchMessage(ref msg);
+            }
+            if (hook != IntPtr.Zero) { Native.UnhookWindowsHookEx(hook); hook = IntPtr.Zero; }
         }
 
         IntPtr HookProc(int code, IntPtr wParam, IntPtr lParam)
@@ -370,7 +429,7 @@ namespace TaskbarSplit
                         {
                             state = State.Idle;
                             haveFirstClick = false;
-                            Native.PostMessage(Handle, WM_INJECT_DOWN, IntPtr.Zero, IntPtr.Zero);
+                            Native.PostThreadMessage(threadId, WM_INJECT_DOWN, IntPtr.Zero, IntPtr.Zero);
                         }
                     }
                     else if (buttons.OverTaskbar(p) && unchecked(Environment.TickCount - lastRefreshTick) > 300)
@@ -429,25 +488,20 @@ namespace TaskbarSplit
                 || (Native.GetAsyncKeyState(0x12) & 0x8000) != 0;    // Alt
         }
 
-        protected override void WndProc(ref Message m)
+        static void InjectDown()
         {
-            if (m.Msg == (int)WM_INJECT_DOWN)
-            {
-                Native.INPUT[] input = new Native.INPUT[1];
-                input[0].type = 0; // INPUT_MOUSE
-                input[0].mi.dwFlags = 0x0002; // MOUSEEVENTF_LEFTDOWN
-                input[0].mi.dwExtraInfo = OwnMarker;
-                Native.SendInput(1, input, Marshal.SizeOf(typeof(Native.INPUT)));
-                return;
-            }
-            base.WndProc(ref m);
+            Native.INPUT[] input = new Native.INPUT[1];
+            input[0].type = 0; // INPUT_MOUSE
+            input[0].mi.dwFlags = 0x0002; // MOUSEEVENTF_LEFTDOWN
+            input[0].mi.dwExtraInfo = OwnMarker;
+            Native.SendInput(1, input, Marshal.SizeOf(typeof(Native.INPUT)));
         }
 
         public void Dispose()
         {
-            if (hook != IntPtr.Zero) { Native.UnhookWindowsHookEx(hook); hook = IntPtr.Zero; }
+            Native.PostThreadMessage(threadId, WM_QUIT, IntPtr.Zero, IntPtr.Zero);
+            thread.Join(1000);
             buttons.Dispose();
-            DestroyHandle();
         }
     }
 
